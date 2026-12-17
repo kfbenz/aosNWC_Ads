@@ -13,6 +13,10 @@
 -- See the License for the specific language governing permissions and
 -- limitations under the License.
 
+-- SUPERSEDED (December 2026): use `flask import-access` (app/access_import.py) instead.
+-- This script is kept for reference only. It is not repeatable, it lacks the fixes
+-- described in docs/operations.md section 9.1, and it does not apply app/import_rules.py.
+
 CREATE TABLE IF NOT EXISTS staging_contacts (
     account_number VARCHAR(50) NULL,
     advertiser VARCHAR(255) NULL,

@@ -65,6 +65,10 @@ def create_app(config_object=Config) -> Flask:
     app.register_blueprint(admin_bp)
     app.register_blueprint(help_bp)
 
+    from app.access_import import import_access_command
+
+    app.cli.add_command(import_access_command)
+
     @app.context_processor
     def inject_layout():
         return {

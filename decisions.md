@@ -117,7 +117,7 @@ Rationale:
 
 Implementation status:
 - Export script: scripts/export_access_csv.ps1
-- Staging/import SQL: sql/002_staging_import.sql
+- Import: `flask import-access` (app/access_import.py); sql/002_staging_import.sql is superseded (Decision 18)
 
 ## Decision 9: Linux runtime is the production deployment standard
 
@@ -239,6 +239,19 @@ Date: 2026-11
 
 Decision:
 All code is copyright the Archdiocese of Seattle (author Kevin F Benz) and licensed under the Apache License 2.0, with a header in each source file.
+
+## Decision 18: A repeatable Python import that applies recorded business answers
+
+Date: 2026-12
+
+Decision:
+`flask import-access` replaces `sql/002_staging_import.sql`. Each run empties `ad_placements`, `accounts`, and `audit_log`, loads both Access CSV files in one transaction, and applies the business-owner answers in `app/import_rules.py` (orphan remaps, accounts to create, duplicate ads to skip). Ad rows with nothing but an account number are not loaded. Lookup lists and the normalization map are kept.
+
+Rationale:
+- The migration will run several times before cutover. Answers recorded as code survive every reload; fixes made by hand do not.
+- One transaction means a failed import changes nothing.
+- The test suite loads data with the same code, so every rule is tested.
+- Empty rows carry no information, and they remain in the Access archive.
 
 ## Open decisions requiring stakeholder input
 

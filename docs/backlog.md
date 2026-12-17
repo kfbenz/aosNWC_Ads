@@ -39,8 +39,8 @@ Cutover cannot happen until **C-01** (sign-in), **C-02** (backups), **C-04** and
 | C-01 | **Microsoft Entra sign-in.** IT creates the app registration with the three app roles, redirect URI, and front-channel logout URL, and sends the tenant ID, client ID, and client secret ([operations.md](operations.md) section 6.1). Dev sets `AUTH_MODE=entra` and tests each role. IT assigns staff to roles, preferably through groups. IT sent the IDs and secret on 2026-11-16; the secret expires on 2028-11-15. | IT, Dev | S | In progress: switching on |
 | C-02 | **Backups.** A nightly `mariadb-dump` with 14-day retention, Azure Backup for the VM, and a first restore test ([operations.md](operations.md) section 7). | Dev, IT | S | Proposed; not confirmed |
 | C-03 | **Restrict SSH.** The network security group allows port 22 from any address. Limit it to Archdiocese addresses, or use Azure Bastion or just-in-time access. | IT | S | Open |
-| C-04 | **Commit the import fixes.** Apply the three fixes made by hand on the server to `sql/002_staging_import.sql`: `'\r\n'` line endings, `ESCAPED BY ''`, and the commission range guard ([operations.md](operations.md) section 9.1). | Dev | S | Open |
-| C-05 | **Cutover script and runbook.** The import is not repeatable: it overwrites account edits and duplicates ads ([operations.md](operations.md) section 9.2). Write a script that backs up, empties `ad_placements`, `accounts`, and `audit_log`, imports, and prints reconciliation figures (account count, ad count, orphan count, `SUM(amount)` per year) next to the Access figures. Rehearse it once on a copy of the database. Include a rollback plan (return to Access). | Dev | M | Open |
+| C-04 | **Commit the import fixes.** Done: `flask import-access` replaces `sql/002_staging_import.sql` and includes the three server fixes ([operations.md](operations.md) section 9.1). | Dev | S | Done |
+| C-05 | **Cutover script and runbook.** The repeatable import is done: `flask import-access` empties `ad_placements`, `accounts`, and `audit_log`, loads both CSV files in one transaction, applies the rules in `app/import_rules.py`, and prints reconciliation figures (operations.md section 9). Still open: rehearse it once on a copy of the production database, compare the figures with Access, and write the rollback plan (return to Access). | Dev | M | In progress |
 | C-06 | **Acceptance by the business owner.** Run each report for a recent period in both systems and compare the results. Add, edit, and search for test records. Read the in-app help and correct it. Sign off. | BO | M | Open |
 | C-07 | **Business decisions D-01 to D-05** (section 2) that affect day-one behavior. | BO | S | Open |
 | C-08 | **Allow-list policy after Entra.** Decided 2026-11-16: allow list off, so staff can work from home; Entra sign-in protects every page. | IT, BO | S | Done |
@@ -59,7 +59,7 @@ Cutover cannot happen until **C-01** (sign-in), **C-02** (backups), **C-04** and
 | D-05 | **Is entering commission as a percentage (10 for 10%) acceptable?** Access stored a fraction (0.10). | Staff habits; a wrong entry gives 0.1% instead of 10%. | Open |
 | D-06 | **Policy for duplicate advertisers.** How to decide that two accounts are the same advertiser, and which account number survives. | Needed before a merge-accounts feature (I-02). | Open |
 | D-07 | **The approved values for Sales, Size, and Section**, including which spellings mean the same thing. | Drives the merges and lookup lists in P-01. | Open |
-| D-08 | **Owners for orphan ads.** Which account each group of orphan ads belongs to, where the screen cannot suggest one. | Drives P-02. | Open |
+| D-08 | **Owners for orphan ads.** Answered 2026-12-17 for 003447, 003875, INTHOS, INTTVM, INTVIC, INTVFC, STEWAR, and the empty rows; the answers are rules in `app/import_rules.py`. Open: the blank-number group (ABS ads, 2010 and 2019) and the other older groups. | Drives P-02. | In progress |
 
 ## 3. Data cleanup (after the final import)
 
@@ -68,7 +68,7 @@ Do these **after** the cutover import (C-05). Changes made in NWC Ads before the
 | ID | Item | Owner | Size | Status |
 |---|---|---|---|---|
 | P-01 | **Merge spellings and fill the lookup lists**, in this order: Sales (about 20 values), Section, then Size (about 830 spellings). Use Admin › Normalization map, then Admin › Lookup lists. | BO, Admin | L | Open |
-| P-02 | **Resolve the 439 orphan ads.** Use Admin › Orphan ads: attach each group to an account, or create the missing account. | BO, Admin | M | Open |
+| P-02 | **Resolve the remaining orphan ads** (81 ads in 30 groups after the import rules; 439 before). Add each answer to `app/import_rules.py` until the final import, so it survives the reload; after cutover, use Admin › Orphan ads. Use Admin › Orphan ads: attach each group to an account, or create the missing account. | BO, Admin | M | Open |
 | P-03 | **Retire Access.** Keep the final `.accdb` read-only in an archive location that OneDrive does not sync, record where it is, and remove staff shortcuts to it. | BO, IT | S | Open |
 
 ## 4. Technical debt

@@ -255,22 +255,34 @@ sudo chmod 755 /etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh
 ### 9.1 The import pipeline
 
 1. On a Windows workstation, export the two Access tables to CSV with `scripts/export_access_csv.ps1` (see [developer-guide.md](developer-guide.md) section 1.1).
-2. Copy the CSV files to the server, into `/opt/aos_nwc_ads/exports/access_csv/` (mode `700` folder, `600` files).
-3. Load them with `sql/002_staging_import.sql`, using `mariadb --local-infile=1`. The script loads the staging tables, upserts accounts, and inserts ads.
+2. Copy the CSV files to the server, into `/opt/aos_nwc_ads/exports/access_csv/`. The service account must be able to read them; keep them private to it:
+   ```bash
+   sudo chown -R www-data:www-data /opt/aos_nwc_ads/exports
+   sudo chmod 700 /opt/aos_nwc_ads/exports/access_csv
+   sudo chmod 600 /opt/aos_nwc_ads/exports/access_csv/*.csv
+   ```
+3. Back up the database (section 7.2).
+4. Run the import. It asks for confirmation before it deletes anything:
+   ```bash
+   cd /opt/aos_nwc_ads
+   sudo -u www-data .venv/bin/flask --app run.py import-access --csv-dir /opt/aos_nwc_ads/exports/access_csv
+   ```
+5. Save the report it prints, and compare it with Access (section 9.3, step 6).
 
-> **The committed `sql/002_staging_import.sql` is missing three fixes** that were applied by hand on the server for the November 2026 import (backlog item C-04):
-> - `LINES TERMINATED BY '\r\n'` instead of `'\n'`, because the Access export uses Windows line endings.
-> - `ESCAPED BY ''` instead of `ESCAPED BY '"'`. The original value merged fields, which caused the error "Data too long for column 'city'".
-> - A guard on `commission_percent`: `CASE WHEN value BETWEEN 0 AND 1 THEN value ELSE NULL END`. One Access row holds 3717, which is out of range.
+What the import does (`app/access_import.py`):
+
+- **Wipes, then loads.** It deletes every ad, every account, and the audit log, then loads both CSV files. All of this happens in one transaction: if anything fails, the database is unchanged.
+- **Keeps NWC Ads work** that is not Access data: the lookup lists and the normalization map.
+- **Applies the business-owner answers** in `app/import_rules.py`: orphan account numbers attached to the right account, accounts that Access lacks, and duplicate ads to skip. To record a new answer, see [developer-guide.md](developer-guide.md) recipe 4.9.
+- **Skips empty rows**: ad rows that hold nothing but an account number (474 in the December 2026 export).
+- **Includes the three fixes** that were made by hand to the old `sql/002_staging_import.sql` on the server: Windows line endings, no quote escaping, and blank commission values outside 0 to 1 (one Access row holds 3717). That SQL script is superseded; do not use it.
+- **Marks the rows** as created by "Access import", and does not write audit entries for the load.
+
+The report lists the accounts and ads loaded, each rule applied, the orphan ads left, and the amount per run year. A line that starts with `WARNING` needs attention, for example a rule whose target account is missing from the export.
 
 ### 9.2 Running the import again
 
-The import is **not safe to run twice** on the same database:
-
-- Accounts are **upserted**, so the Access values overwrite any edits made in NWC Ads.
-- Ads are **inserted without duplicate checks**, so every ad is added a second time.
-
-For the final cutover import, empty the tables first (section 9.3). Any cleanup done in NWC Ads before then, such as merges, orphan fixes, and test edits, is discarded. Lookup lists and the normalization map survive, because the import does not touch them.
+The import is **safe to run as often as needed**. Each run gives the same result for the same CSV files, without duplicates. It also **discards everything entered in NWC Ads since the last import**: account and ad edits, new ads, orphan fixes, merges in the ads, and the audit log. Record lasting answers about Access data in `app/import_rules.py` rather than fixing them by hand, until the final import.
 
 ### 9.3 Cutover runbook (outline)
 
@@ -280,8 +292,8 @@ The full runbook is backlog item C-05. The outline:
 2. **Freeze Access:** staff stop using Access at an agreed time. Make the `.accdb` read-only.
 3. **Export** the final CSVs from Access, and copy them to the server.
 4. **Back up** MariaDB (section 7.2).
-5. **Reload:** `DELETE FROM ad_placements; DELETE FROM accounts; DELETE FROM audit_log;`, then run the corrected import (section 9.1).
-6. **Reconcile:** compare the counts and totals with Access: the number of accounts, the number of ads, the number of orphan ads, and `SUM(amount)` per year. They must match exactly.
+5. **Reload:** run `flask import-access` (section 9.1). It empties the tables itself.
+6. **Reconcile:** compare the import report with Access: the number of accounts, the number of ads, the number of orphan ads, and `SUM(amount)` per year. The figures differ from Access only by what the report says the rules did (empty rows and duplicate ads skipped, accounts created).
 7. **Switch on:** set `AUTH_MODE=entra` (if not already), restart the service, and sign in as each role.
 8. **Announce** the switch to staff, with a link to Help › Getting started.
 9. **After cutover:** do the data cleanup (merges, lookup lists, orphans) in NWC Ads. Keep the final `.accdb` as a read-only archive.

@@ -27,7 +27,7 @@ import json
 import os
 import re
 import sys
-from datetime import datetime
+from datetime import date as _date, datetime
 from decimal import Decimal, InvalidOperation
 from urllib.parse import parse_qs, urlparse
 
@@ -43,6 +43,7 @@ from sqlalchemy import Integer, select  # noqa: E402
 from config import Config  # noqa: E402
 import app.auth as auth_module  # noqa: E402
 from app import create_app  # noqa: E402
+from app.access_import import run_import  # noqa: E402
 from app.audit import AuditLog  # noqa: E402
 from app.auth import CurrentUser  # noqa: E402
 from app.extensions import db  # noqa: E402
@@ -102,46 +103,28 @@ for _m in (AdNormalizationMap, AdSection, AdSize, BillingStatus, SalesRep):
     _m.__table__.c.id.type = Integer()
 
 
+CONTACTS_CSV = os.path.join(CSV_DIR, "tbl_ProgressContacts_01.csv")
+ADS_CSV = os.path.join(CSV_DIR, "tbl_ProgressAds_01.csv")
+
+
 def load_data(app, ad_limit=None):
+    """Load the Access exports with the production import (flask import-access)."""
+    ads_path = ADS_CSV
+    if ad_limit:
+        # A shorter copy of the ads file, for the quicker Entra-mode run.
+        import tempfile
+        tmp = tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False, encoding="utf-8", newline="")
+        with open(ADS_CSV, encoding="utf-8-sig", newline="") as f, tmp:
+            reader = csv.reader(f)
+            writer = csv.writer(tmp)
+            for i, r in enumerate(reader):
+                if i > ad_limit:
+                    break
+                writer.writerow(r)
+        ads_path = tmp.name
     with app.app_context():
         db.create_all()
-        with open(os.path.join(CSV_DIR, "tbl_ProgressContacts_01.csv"), encoding="utf-8-sig", newline="") as f:
-            for r in csv.DictReader(f):
-                acct = blank(r["AccountNumber"])
-                if not acct:
-                    continue
-                db.session.add(Account(
-                    account_number=acct[:6], advertiser=blank(r["Advertiser"]), contact_name=blank(r["Contact"]),
-                    address1=blank(r["Address"]), address2=blank(r["Address2"]), city=blank(r["City"]),
-                    state_code=blank(r["State"]), postal_code=blank(r["Zip"]), phone=blank(r["Phone"]),
-                    email=blank(r["Email"]), category=blank(r["Category"]), is_email_list=truthy(r["EmailList"]),
-                    fax=blank(r["Fax"]), website=blank(r["Website"]), ad_ops=blank(r["AdOps"]),
-                    contact_notes=blank(r["ConNotes"]),
-                    directory_years=blank(r["DirectoryYears"]), is_current_advertiser=truthy(r["CurrentAdvertiser"]),
-                    is_past_advertiser=truthy(r["PastAdvertiser"]), is_prospect=truthy(r["Prospect"]),
-                ))
-        db.session.flush()
-        known = {a for (a,) in db.session.query(Account.account_number)}
-        with open(os.path.join(CSV_DIR, "tbl_ProgressAds_01.csv"), encoding="utf-8-sig", newline="") as f:
-            for i, r in enumerate(csv.DictReader(f)):
-                if ad_limit and i >= ad_limit:
-                    break
-                legacy = blank(r["AccountNumber"])
-                legacy = legacy[:6] if legacy else None
-                db.session.add(AdPlacement(
-                    legacy_account_number=legacy, account_number=legacy if legacy in known else None,
-                    commission_percent=parse_dec(r["CommissionPercent"], Decimal(0), Decimal(1)),
-                    date_sold=parse_date(r["DateSold"]), date_run=parse_date(r["DateRun"]),
-                    description=blank(r["Description"]), authorized_by=blank(r["AuthorizedBy"]),
-                    sales_rep_raw=blank(r["Sales"]), amount=parse_dec(r["Amount"]),
-                    size_raw=blank(r["Size"]), section_raw=blank(r["Section"]), ad_page=blank(r["AdPage"]),
-                    run_code=blank(r["Run #"]), bill_number=blank(r["BillNumber"]),
-                    billed_raw=blank(r["Billed"]), ad_notes=blank(r["AdNotes"]),
-                ))
-        db.session.commit()
-        # The bulk load is not user activity; clear what the audit listener recorded.
-        db.session.execute(AuditLog.__table__.delete())
-        db.session.commit()
+        return run_import(CONTACTS_CSV, ads_path)
 
 
 # ================================================================ DEV MODE
@@ -155,8 +138,76 @@ class DevConfig(Config):
 
 print("== Dev mode (full data)")
 dev_app = create_app(DevConfig)
-load_data(dev_app)
+first_report = load_data(dev_app)
 client = dev_app.test_client()
+
+# ---- Access import (flask import-access) and the business-owner rules in app/import_rules.py
+print("-- access import")
+with open(ADS_CSV, encoding="utf-8-sig", newline="") as _f:
+    _raw_ads = list(csv.DictReader(_f))
+_content = ("DateSold", "DateRun", "Amount", "Description", "AuthorizedBy", "Sales", "Size", "Section",
+            "AdPage", "Run #", "BillNumber", "Billed", "AdNotes")
+expected_empty = sum(1 for r in _raw_ads if not any(blank(r[c]) for c in _content))
+check(f"import: skips the {expected_empty} empty ad rows", first_report.skipped_empty == expected_empty and expected_empty > 0)
+check("import: ads loaded + skipped = Access rows",
+      first_report.ads + first_report.skipped_empty + sum(first_report.skipped_rules.values()) == len(_raw_ads))
+
+
+def ads_under(legacy):
+    return db.session.execute(select(AdPlacement.account_number, AdPlacement.description, AdPlacement.date_run)
+                              .where(AdPlacement.legacy_account_number == legacy)).all()
+
+
+with dev_app.app_context():
+    st_michael = ads_under("003447")
+    check(f"import rule: 003447 -> 001104 St Michael School, Olympia ({len(st_michael)} ads)",
+          len(st_michael) == 14 and all(a.account_number == "001104" for a in st_michael))
+    check("import rule: INTTVM -> INTMTV", [a.account_number for a in ads_under("INTTVM")] == ["INTMTV", "INTMTV"])
+    stewar = ads_under("STEWAR")
+    check("import rule: STEWAR -> INT (Stewardship.ACA.OYYAE.CYO)", len(stewar) == 8 and {a.account_number for a in stewar} == {"INT"})
+    inthos = db.session.get(Account, "INTHOS")
+    check("import rule: account INTHOS created (Interoffice) with its 6 ads",
+          inthos is not None and inthos.category == "Interoffice" and len(inthos.ad_placements) == 6)
+    gion = db.session.get(Account, "003875")
+    check("import rule: account 003875 Albert Gion created with its 2 ads",
+          gion is not None and gion.advertiser == "Albert Gion" and len(gion.ad_placements) == 2)
+    check("import rule: INTVIC and INTVFC Deacon Formation duplicates skipped",
+          not ads_under("INTVIC") and not ads_under("INTVFC")
+          and first_report.skipped_rules == {("INTVIC", "duplicate of the INTDEC ad"): 1, ("INTVFC", "duplicate of the INTDEC ad"): 1})
+    check("import: INTDEC keeps its own October 2022 Deacon Formation ad",
+          any(a.date_run == _date(2022, 10, 1) for a in ads_under("INTDEC")))
+    check("import: commission outside 0 to 1 left blank",
+          db.session.scalar(select(db.func.count(AdPlacement.id)).where(AdPlacement.commission_percent > 1)) == 0
+          and first_report.bad_commission >= 1)
+    check("import: audit log empty, rows marked 'Access import'",
+          db.session.scalar(select(db.func.count(AuditLog.id))) == 0
+          and db.session.get(Account, "001104").created_by == "Access import")
+    check("import: no warnings for missing remap targets", not first_report.remap_missing)
+    counts_1 = (db.session.scalar(select(db.func.count()).select_from(Account.__table__)),
+                db.session.scalar(select(db.func.count(AdPlacement.id))),
+                db.session.scalar(select(db.func.sum(AdPlacement.amount))))
+    # Work done in NWC Ads that the import must keep: a lookup value. And an edit it must discard.
+    db.session.add(SalesRep(code="ZZ-IMPORT-TEST"))
+    db.session.get(Account, "001104").advertiser = "Edited before reload"
+    db.session.commit()
+
+# Run the import again through the command line, as on the server: same result, no duplicates.
+cli = dev_app.test_cli_runner().invoke(args=["import-access", "--csv-dir", CSV_DIR, "--yes"])
+check("import: flask import-access runs", cli.exit_code == 0 and "Import complete." in cli.output)
+check("import: report shows rules and orphans", "Attached 14 ads from 003447 to 001104" in cli.output
+      and "Skipped 1 under INTVIC" in cli.output and "Orphan ads:" in cli.output)
+with dev_app.app_context():
+    counts_2 = (db.session.scalar(select(db.func.count()).select_from(Account.__table__)),
+                db.session.scalar(select(db.func.count(AdPlacement.id))),
+                db.session.scalar(select(db.func.sum(AdPlacement.amount))))
+    check(f"import: a second run gives the same counts, no duplicates {counts_2[:2]}", counts_1 == counts_2)
+    check("import: second run replaces edits with Access data", db.session.get(Account, "001104").advertiser != "Edited before reload")
+    check("import: lookup lists survive the reload",
+          db.session.scalar(select(SalesRep.id).where(SalesRep.code == "ZZ-IMPORT-TEST")) is not None)
+    db.session.execute(SalesRep.__table__.delete().where(SalesRep.code == "ZZ-IMPORT-TEST"))
+    db.session.commit()
+cli = dev_app.test_cli_runner().invoke(args=["import-access", "--csv-dir", CSV_DIR], input="n\n")
+check("import: without --yes it asks, and 'n' stops it", cli.exit_code != 0 and "Continue?" in cli.output)
 
 with dev_app.app_context():
     orphan_id = db.session.scalar(select(AdPlacement.id).where(AdPlacement.account_number.is_(None)).limit(1))
@@ -172,8 +223,9 @@ def get(c, url):
 
 status, html, _ = get(client, "/")
 check("index 200", status == 200)
-check("index shows all 11,868 ads", "<strong>11,868</strong> ads" in html)
-check("index total $4,720,332.27", "$4,720,332.27" in html)
+# 11,868 Access rows, less 474 empty rows and the 2 Deacon Formation duplicates (app/import_rules.py).
+check("index shows all 11,392 ads", "<strong>11,392</strong> ads" in html)
+check("index total $4,716,082.27 (Access less the 2 x $2,125 duplicates)", "$4,716,082.27" in html)
 check("index shows 50 rows", html.count('href="/ads/') == 50)
 check("dev banner shown", "Development mode" in html)
 check("menu: Ads link active", re.search(r'<li class="active">\s*<a href="/">Ads</a>', html) is not None)
@@ -184,7 +236,7 @@ check("csrf meta tag present", 'name="csrf-token"' in html)
 
 status, html, _ = get(client, "/?rep=kh")
 m = re.search(r"<strong>([\d,]+)</strong> ads", html)
-check("rep=kh returns 9,852", m and m.group(1) == "9,852")
+check("rep=kh returns 9,850 (both skipped duplicates were KH)", m and m.group(1) == "9,850")
 
 status, html, _ = get(client, "/?q=" + sample_word)
 check("search finds results", status == 200 and "No ads match" not in html)
@@ -242,7 +294,7 @@ check("audit page lists changes", status == 200 and "pat@example.org" in html an
 # ---- accounts
 print("-- accounts")
 status, html, _ = get(client, "/accounts/")
-check("accounts list 200 with 827 accounts", status == 200 and "<strong>827</strong> accounts" in html)
+check("accounts list 200 with 829 accounts (827 from Access + INTHOS and 003875 by rule)", status == 200 and "<strong>829</strong> accounts" in html)
 check("menu: Accounts active", re.search(r'<li class="active">\s*<a href="/accounts/">Accounts</a>', html) is not None)
 status, html, _ = get(client, "/accounts/?flag=email")
 check("accounts flag=email shows 105", "<strong>105</strong> accounts" in html)
@@ -520,9 +572,21 @@ print("-- search")
 from urllib.parse import urlencode  # noqa: E402
 
 contacts_by_acct = {r["AccountNumber"].strip(): r for r in csv_contacts if r["AccountNumber"].strip()}
+# Apply the business-owner import rules (app/import_rules.py) to the raw CSV, as the import does.
+from app import import_rules  # noqa: E402
+_skip_rules = {(s["legacy"], s["date_run"], s["description"]) for s in import_rules.SKIP_ADS}
 ads_by_acct = {}
 for r in csv_ads:
-    ads_by_acct.setdefault(r["AccountNumber"].strip(), []).append(r)
+    _a = r["AccountNumber"].strip()[:6]
+    if (_a, parse_date(r["DateRun"]), r["Description"].strip()) in _skip_rules:
+        continue
+    if _a not in contacts_by_acct:
+        _a = import_rules.ACCOUNT_REMAP.get(_a, _a)
+    ads_by_acct.setdefault(_a, []).append(r)
+_blank_contact = {k: "" for k in csv_contacts[0]}
+for _num, _d in import_rules.ACCOUNTS_TO_CREATE.items():
+    contacts_by_acct.setdefault(_num, {**_blank_contact, "AccountNumber": _num,
+                                       "Advertiser": _d["advertiser"], "Category": _d["category"]})
 
 
 def has(value, needle):
@@ -715,7 +779,7 @@ client.post("/admin/normalization/sales/merge", data={"values": ["kh", "Kh", "kH
 with dev_app.app_context():
     exact_kh = db.session.scalar(select(db.func.count(AdPlacement.id)).where(AdPlacement.sales_rep_raw == "KH"))
     variants = db.session.scalar(select(db.func.count(AdPlacement.id)).where(AdPlacement.sales_rep_raw.in_(["kh", "Kh", "kH"])))
-    check(f"merge: all 9,852 KH ads now spelled exactly KH (got {exact_kh})", exact_kh == 9852 and variants == 0)
+    check(f"merge: all 9,850 KH ads now spelled exactly KH (got {exact_kh})", exact_kh == 9850 and variants == 0)
     maps = db.session.scalars(select(AdNormalizationMap).where(AdNormalizationMap.domain == "sales", AdNormalizationMap.approved_at.is_not(None))).all()
     check("merge: decisions recorded in normalization map", {m.raw_value for m in maps} == {"kh", "Kh", "kH"} and all(m.normalized_value == "KH" and m.approved_by == "dev@localhost" for m in maps))
     merge_rows = db.session.scalars(select(AuditLog).where(AuditLog.entity == "ad_placements", AuditLog.action == "update",
@@ -726,7 +790,7 @@ with dev_app.app_context():
 status, html, _ = get(client, "/admin/normalization?domain=sales")
 check("merge: recent merges shown", "Recent merges for Sales" in html)
 status, html, _ = get(client, "/?rep=KH")
-check("merge: ads list still finds 9,852 KH ads", "<strong>9,852</strong> ads" in html)
+check("merge: ads list still finds 9,850 KH ads", "<strong>9,850</strong> ads" in html)
 
 resp = client.post("/admin/normalization/size/preview", data={"values": ["1/4 pg"], "target": "1/4 page"})
 check("merge preview: offers to add a new target to the list", "Also add" in resp.get_data(as_text=True))

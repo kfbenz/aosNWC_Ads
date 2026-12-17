@@ -60,7 +60,7 @@ flask --app run.py db upgrade        # Creates the tables (see section 5)
 flask --app run.py run --debug       # http://127.0.0.1:5000
 ```
 
-Load data with `sql/002_staging_import.sql`. Read [operations.md](operations.md) section 9 first, because the committed version of that script still lacks three fixes.
+Load data with `flask --app run.py import-access` (it reads `exports/access_csv/` by default). See [operations.md](operations.md) section 9.
 
 **Never point a workstation at the production database.**
 
@@ -190,6 +190,17 @@ Every schema change goes through an Alembic revision in `migrations/versions/`. 
 5. For a data change, such as filling a new column, update rows through the ORM in a script, or write the `audit_log` rows explicitly. Otherwise the change leaves no audit trail.
 
 Never edit a revision that production has already applied. Write a new one instead.
+
+### 4.9 Record an answer about Access data (import rules)
+
+Until the final cutover, every import reloads all accounts and ads from Access, so a fix made by hand in NWC Ads is lost. Put the answer in `app/import_rules.py` instead:
+
+- `ACCOUNT_REMAP`: an orphan account number, and the existing account its ads belong to.
+- `ACCOUNTS_TO_CREATE`: an account that Access lacks, created only if the export does not contain it.
+- `SKIP_ADS`: ads not to load, matched on old account number, run date, and description.
+- `SKIP_EMPTY_ADS`: skip rows that hold only an account number.
+
+Add a comment with who decided and when. Add a check to `tests/smoke_test.py` (section "access import"), run the tests, and note the new figures in the import report. The import prints a warning when a remap target is missing from the export.
 
 ## 5. Database setup notes
 
